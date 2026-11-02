@@ -17,6 +17,7 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
+use crate::keyboard::ModifiersState;
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
@@ -234,6 +235,16 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::LostFocus => {
                     HAS_FOCUS.store(false, Ordering::Relaxed);
+                    // Clear modifiers that may have been held when Android removed focus.
+                    callback(
+                        event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::ModifiersChanged(
+                                ModifiersState::empty().into(),
+                            ),
+                        },
+                        self.window_target(),
+                    );
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -434,6 +445,31 @@ impl<T: 'static> EventLoop<T> {
                         input_status = InputStatus::Unhandled
                     },
                     keycode => {
+                        // Android carries the current modifier state on each KeyEvent.
+                        // Publish it before KeyboardInput so consumers see modifiers for
+                        // the key being processed.
+                        let meta_state = key.meta_state();
+                        let mut modifiers = ModifiersState::empty();
+                        if meta_state.shift_on() {
+                            modifiers.insert(ModifiersState::SHIFT);
+                        }
+                        if meta_state.ctrl_on() {
+                            modifiers.insert(ModifiersState::CONTROL);
+                        }
+                        if meta_state.alt_on() {
+                            modifiers.insert(ModifiersState::ALT);
+                        }
+                        if meta_state.meta_on() {
+                            modifiers.insert(ModifiersState::SUPER);
+                        }
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::ModifiersChanged(modifiers.into()),
+                            },
+                            self.window_target(),
+                        );
+
                         let state = match key.action() {
                             KeyAction::Down => event::ElementState::Pressed,
                             KeyAction::Up => event::ElementState::Released,
