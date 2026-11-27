@@ -3,10 +3,10 @@ use std::collections::VecDeque;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction, TextInputState};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -34,6 +34,13 @@ pub(crate) use crate::cursor::{
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
+
+// GameTextInput delivers full text-buffer snapshots; winit's IME events are deltas.
+static IME_TEXT_MIRROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn ime_text_mirror() -> &'static Mutex<String> {
+    IME_TEXT_MIRROR.get_or_init(|| Mutex::new(String::new()))
+}
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -507,6 +514,47 @@ impl<T: 'static> EventLoop<T> {
                         };
                         callback(event, self.window_target());
                     },
+                }
+            },
+            InputEvent::TextEvent(state) => {
+                let new_text = state.text.clone();
+                let old_text = {
+                    let mut mirror = ime_text_mirror()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    std::mem::replace(&mut *mirror, new_text.clone())
+                };
+
+                // Only forward an appended suffix. The egui-winit version used by
+                // WordCraft does not expose deletion-surrounding IME events yet.
+                // Keep the mirror current so subsequent keystrokes are not duplicated.
+                let prefix_chars = old_text
+                    .chars()
+                    .zip(new_text.chars())
+                    .take_while(|(old, new)| old == new)
+                    .count();
+                let prefix_bytes: usize = old_text
+                    .chars()
+                    .take(prefix_chars)
+                    .map(char::len_utf8)
+                    .sum();
+
+                if prefix_bytes == old_text.len() && prefix_bytes < new_text.len() {
+                    let appended = new_text[prefix_bytes..].to_owned();
+                    callback(
+                        event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)),
+                        },
+                        self.window_target(),
+                    );
+                    callback(
+                        event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::Ime(event::Ime::Commit(appended)),
+                        },
+                        self.window_target(),
+                    );
                 }
             },
             _ => {
